@@ -1,0 +1,320 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VisionGuard CCTV</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{% static 'styles.css' %}">
+</head>
+<body>
+  <!-- Navbar -->
+  <nav class="navbar">
+    <div class="navbar__title">VisionGuard CCTV</div>
+    <div class="navbar__profile">VG</div>
+  </nav>
+
+  <!-- Main layout -->
+  <main class="layout">
+    <!-- Sidebar -->
+    <aside class="control-panel">
+      <!-- Monitoring setup -->
+      <section>
+        <h2 class="section-title">Monitoring setup</h2>
+        <form class="monitor-form" id="monitorForm" method="post">
+          {% csrf_token %}
+          <label class="input-group">
+            <span class="input-label">CCTV YouTube live URL</span>
+            <input type="url" name="youtube_url" placeholder="Paste YouTube Live URL" required>
+          </label>
+          <label class="input-group">
+            <span class="input-label">Event to detect</span>
+            <input type="text" name="event" placeholder="e.g. Alert me if door opens" required>
+          </label>
+          <button type="submit" class="btn-primary">Monitor</button>
+          <p class="form-feedback" id="formFeedback" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <!-- Recent alerts -->
+      <section class="alerts">
+        <h2 class="section-title">Recent alerts</h2>
+        <div class="alerts-list" id="alertsList" role="log" aria-live="polite">
+          <div class="alert-card alert-card--empty">No alerts yet</div>
+        </div>
+      </section>
+
+      <!-- Live agent activity in sidebar -->
+      <section class="ai-feed">
+        <h2 class="section-title">Live agent activity</h2>
+        <div class="ai-feed__log" id="aiFeed" role="log" aria-live="polite">
+          <p class="ai-feed__placeholder">When you start monitoring, the agent’s actions will appear here.</p>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Video panel -->
+    <section class="video-panel">
+      <h2 class="section-title section-title--primary">Camera preview</h2>
+      <div class="video-wrapper">
+        <div id="videoPlaceholder" class="video-placeholder">Waiting for stream URL…</div>
+        <video id="monitorVideo" class="video-player" controls autoplay muted playsinline hidden></video>
+      </div>
+      <p class="video-status" id="videoStatus">No monitoring session yet.</p>
+      <!-- Important: there is no aiFeed block here any more -->
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const form = document.getElementById('monitorForm');
+      if (!form) return;
+
+      const urlInput = form.querySelector('input[name="youtube_url"]');
+      const eventInput = form.querySelector('input[name="event"]');
+      const feedback = document.getElementById('formFeedback');
+      const aiFeed = document.getElementById('aiFeed');
+      const alertsList = document.getElementById('alertsList');
+      const videoEl = document.getElementById('monitorVideo');
+      const videoPlaceholder = document.getElementById('videoPlaceholder');
+      const videoStatus = document.getElementById('videoStatus');
+      const button = form.querySelector('.btn-primary');
+      const csrfTokenInput = form.querySelector('input[name="csrfmiddlewaretoken"]');
+      const csrfToken = csrfTokenInput ? csrfTokenInput.value : '';
+
+      let pollHandle = null;
+      let currentCamera = null;
+      let lastIndex = 0;
+      const seenAlerts = new Set();
+
+      const escapeHtml = (text) =>
+        String(text).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+
+      const formatTime = (value) => {
+        const d = new Date(value);
+        if (Number.isNaN(d.getTime())) return value;
+        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      };
+
+      const clearFeedPlaceholder = () => {
+        const placeholder = aiFeed.querySelector('.ai-feed__placeholder');
+        if (placeholder) placeholder.remove();
+      };
+
+      const ensureAlertPlaceholder = () => {
+        if (!alertsList.querySelector('.alert-card')) {
+          alertsList.innerHTML = '<div class="alert-card alert-card--empty">No alerts yet</div>';
+        }
+      };
+
+      // Friendly agent activity cards instead of raw logs
+      const renderLog = (entry) => {
+        clearFeedPlaceholder();
+
+        const container = document.createElement('article');
+        container.className = 'ai-entry';
+
+        const rawMessage = String(entry.message || '');
+        let label = 'System';
+        let messageText = rawMessage;
+
+        if (rawMessage.startsWith('GPT:')) {
+          label = 'AI';
+          messageText = rawMessage.replace(/^GPT:\s*/i, '');
+        } else if (rawMessage.toLowerCase().includes('event detected')) {
+          label = 'Alert';
+          container.classList.add('ai-entry--alert');
+        }
+
+        const frameLabel = entry.frame != null ? `Frame ${entry.frame}` : 'System';
+
+        container.innerHTML = `
+          <header class="ai-entry__header">
+            <span class="ai-entry__badge ai-entry__badge--${label.toLowerCase()}">${label}</span>
+            <span class="ai-entry__meta">${escapeHtml(frameLabel)} • ${formatTime(entry.timestamp)}</span>
+          </header>
+          <p class="ai-entry__text">${escapeHtml(messageText)}</p>
+        `;
+
+        aiFeed.appendChild(container);
+        aiFeed.scrollTop = aiFeed.scrollHeight;
+      };
+
+      const renderAlert = (entry) => {
+        const placeholder = alertsList.querySelector('.alert-card--empty');
+        if (placeholder) placeholder.remove();
+
+        const card = document.createElement('article');
+        card.className = 'alert-card alert-card--active';
+
+        const imgHtml = entry.image_url
+            ? `<img src="${escapeHtml(entry.image_url)}" alt="Detected frame" class="alert-card__thumb">`
+            : '';
+
+        card.innerHTML = `
+            <div class="alert-card__top">
+            <div class="alert-card__text">
+                <strong>Frame ${entry.frame}</strong>
+                <span>${escapeHtml(entry.message)}</span>
+                <time>${formatTime(entry.timestamp)}</time>
+            </div>
+            ${imgHtml}
+            </div>
+        `;
+
+        alertsList.appendChild(card);
+        };
+
+
+      const stopPolling = () => {
+        if (pollHandle) {
+          clearInterval(pollHandle);
+          pollHandle = null;
+        }
+      };
+
+      const setVideoSource = (streamUrl) => {
+        if (!videoEl) return;
+        if (streamUrl && videoEl.src !== streamUrl) {
+          videoEl.src = streamUrl;
+          videoEl.hidden = false;
+          if (videoPlaceholder) videoPlaceholder.hidden = true;
+          videoEl.play().catch(() => {});
+        }
+      };
+
+      const updateStatusText = (data) => {
+        if (!videoStatus) return;
+        if (data.error) {
+          videoStatus.textContent = `Error: ${data.error}`;
+          return;
+        }
+        switch (data.status) {
+          case 'running':
+            videoStatus.textContent = 'Monitoring in progress…';
+            break;
+          case 'completed':
+            videoStatus.textContent = data.event_detected
+              ? 'Event detected. Monitoring complete.'
+              : 'Monitoring complete. Event not detected.';
+            break;
+          case 'error':
+            videoStatus.textContent = `Monitoring stopped with error${data.error ? `: ${data.error}` : ''}`;
+            break;
+          default:
+            videoStatus.textContent = 'Initializing monitoring session…';
+        }
+      };
+
+      const poll = async () => {
+        if (!currentCamera) return;
+        try {
+          const response = await fetch(`/monitor/${currentCamera}/status/?since=${lastIndex}`);
+          if (!response.ok) throw new Error('Failed to fetch updates');
+          const data = await response.json();
+
+          if (Array.isArray(data.logs)) {
+            data.logs.forEach((entry) => {
+              renderLog(entry);
+              lastIndex = Math.max(lastIndex, (entry.index || 0) + 1);
+            });
+          }
+
+          if (Array.isArray(data.alerts)) {
+            data.alerts.forEach((entry) => {
+              if (seenAlerts.has(entry.index)) return;
+              seenAlerts.add(entry.index);
+              renderAlert(entry);
+            });
+          } else {
+            ensureAlertPlaceholder();
+          }
+
+          if (data.stream_url) {
+            setVideoSource(data.stream_url);
+          }
+
+          updateStatusText(data);
+
+          if (data.error) {
+            feedback.textContent = data.error;
+            feedback.className = 'form-feedback form-feedback--error';
+          }
+
+          if (!data.active) {
+            stopPolling();
+          }
+        } catch (err) {
+          console.error(err);
+        }
+      };
+
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+
+        const youtubeUrl = urlInput.value.trim();
+        const desiredEvent = eventInput.value.trim();
+
+        if (!youtubeUrl || !desiredEvent) {
+          feedback.textContent = 'Please provide both the live URL and the event to detect.';
+          feedback.className = 'form-feedback form-feedback--error';
+          return;
+        }
+
+        stopPolling();
+        seenAlerts.clear();
+        aiFeed.innerHTML = '<p class="ai-feed__placeholder">Waiting for AI responses…</p>';
+        alertsList.innerHTML = '<div class="alert-card alert-card--empty">No alerts yet</div>';
+        feedback.textContent = 'Starting monitoring...';
+        feedback.className = 'form-feedback';
+
+        if (videoPlaceholder) {
+          videoPlaceholder.hidden = false;
+          videoPlaceholder.textContent = 'Waiting for stream URL…';
+        }
+        if (videoEl) {
+          videoEl.pause();
+          videoEl.removeAttribute('src');
+          videoEl.load();
+          videoEl.hidden = true;
+        }
+        if (videoStatus) {
+          videoStatus.textContent = 'Initializing monitoring session…';
+        }
+
+        button.disabled = true;
+
+        try {
+          const res = await fetch('/monitor/', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {}),
+            },
+            body: JSON.stringify({ youtube_url: youtubeUrl, event: desiredEvent }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Unable to start monitoring.');
+
+          currentCamera = data.camera_id;
+          lastIndex = data.next_index || 0;
+          feedback.textContent = 'Monitoring active. Agent updates are streaming.';
+          feedback.className = 'form-feedback form-feedback--success';
+          updateStatusText(data);
+
+          poll();
+          pollHandle = setInterval(poll, 5000);
+        } catch (err) {
+          feedback.textContent = err.message;
+          feedback.className = 'form-feedback form-feedback--error';
+        } finally {
+          button.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
